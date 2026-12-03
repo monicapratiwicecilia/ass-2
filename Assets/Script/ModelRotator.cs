@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 
 /// <summary>
@@ -41,6 +42,15 @@ public class ModelRotator : MonoBehaviour
     float lastPinchDist;
     bool isPinching;
     Camera cam;
+    CaseColorManager caseManager;
+
+    Vector2 holdStartPos;
+    float holdStationarySec;
+    float holdBlanchSec;
+    bool holdEligible;
+    bool isHoldingBlanch;
+    bool blanchDoneThisHold;
+    Vector2 holdBlanchUv;
 
     readonly List<UnityEngine.InputSystem.Controls.TouchControl> activeTouches =
         new List<UnityEngine.InputSystem.Controls.TouchControl>();
@@ -52,6 +62,7 @@ public class ModelRotator : MonoBehaviour
         basePosition = transform.localPosition;
         bodyRenderer = GetComponentInChildren<Renderer>(true);
         cam = Camera.main;
+        caseManager = FindAnyObjectByType<CaseColorManager>();
     }
 
     void OnEnable()
@@ -59,9 +70,17 @@ public class ModelRotator : MonoBehaviour
         zoom = Mathf.Clamp(zoom, minZoom, maxZoom);
     }
 
+    void OnDisable()
+    {
+        ReleaseBlanchIfNeeded();
+    }
+
     void Update()
     {
         if (cam == null) cam = Camera.main;
+        if (caseManager == null) caseManager = FindAnyObjectByType<CaseColorManager>();
+
+        bool handledSinglePointer = false;
 
         // --- Sentuhan (Mobile / HP) ---
         var ts = Touchscreen.current;
@@ -82,11 +101,18 @@ public class ModelRotator : MonoBehaviour
             {
                 isPinching = false;
                 var t = activeTouches[0];
-                if (!t.press.wasPressedThisFrame)
-                    Rotate(t.delta.ReadValue());
+                int touchId = t.touchId.ReadValue();
+                bool overUi = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject(touchId);
+                HandleSinglePointer(
+                    t.position.ReadValue(),
+                    t.press.wasPressedThisFrame,
+                    overUi,
+                    t.delta.ReadValue());
+                handledSinglePointer = true;
             }
             else if (count >= 2)
             {
+                ReleaseBlanchIfNeeded();
                 var t0 = activeTouches[0];
                 var t1 = activeTouches[1];
                 Vector2 p0 = t0.position.ReadValue();
@@ -117,13 +143,133 @@ public class ModelRotator : MonoBehaviour
             if (m != null)
             {
                 if (m.leftButton.isPressed)
-                    Rotate(m.delta.ReadValue());
+                {
+                    bool overUi = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+                    HandleSinglePointer(
+                        m.position.ReadValue(),
+                        m.leftButton.wasPressedThisFrame,
+                        overUi,
+                        m.delta.ReadValue());
+                    handledSinglePointer = true;
+                }
 
                 float scroll = m.scroll.ReadValue().y;
                 if (Mathf.Abs(scroll) > 0.01f)
                     SetZoom(zoom + scroll * scrollSpeed);
             }
         }
+
+        if (!handledSinglePointer)
+        {
+            ReleaseBlanchIfNeeded();
+        }
+    }
+
+    bool CanDirectBlanch()
+    {
+        return caseManager != null
+            && caseManager.ActiveCase >= 0
+            && caseManager.IsRegionPhysicallyScanned(BodyRegion.Dada)
+            && bodyRenderer != null
+            && caseManager.bodyRenderer == bodyRenderer;
+    }
+
+    bool TryRaycastBodyUV(Vector2 screenPos, out Vector2 uv)
+    {
+        uv = Vector2.zero;
+        if (cam == null || bodyRenderer == null) return false;
+        Ray ray = cam.ScreenPointToRay(screenPos);
+        if (Physics.Raycast(ray, out RaycastHit hit, 50f))
+        {
+            if (hit.collider != null && hit.collider.gameObject == bodyRenderer.gameObject)
+            {
+                uv = hit.textureCoord;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void HandleSinglePointer(Vector2 screenPos, bool wasPressedThisFrame, bool overUi, Vector2 dragDelta)
+    {
+        if (wasPressedThisFrame)
+        {
+            ReleaseBlanchIfNeeded();
+            holdStartPos = screenPos;
+            holdStationarySec = 0f;
+            holdBlanchSec = 0f;
+            blanchDoneThisHold = false;
+            holdEligible = !overUi && CanDirectBlanch();
+            return;
+        }
+
+        if (isHoldingBlanch)
+        {
+            if (Vector2.Distance(screenPos, holdStartPos) > 40f)
+            {
+                ReleaseBlanchIfNeeded();
+                if (!overUi) Rotate(dragDelta);
+                return;
+            }
+
+            if (!blanchDoneThisHold)
+            {
+                holdBlanchSec += Time.deltaTime;
+                float norm = Mathf.Clamp01(holdBlanchSec / 3.0f);
+                caseManager.UpdateDirectBlanchHold(holdBlanchUv, norm);
+                if (holdBlanchSec >= 3.0f)
+                {
+                    blanchDoneThisHold = true;
+                }
+            }
+            return;
+        }
+
+        if (holdEligible)
+        {
+            if (Vector2.Distance(screenPos, holdStartPos) > 18f)
+            {
+                holdEligible = false;
+                if (!overUi) Rotate(dragDelta);
+                return;
+            }
+
+            holdStationarySec += Time.deltaTime;
+            if (holdStationarySec >= 0.25f)
+            {
+                if (TryRaycastBodyUV(screenPos, out Vector2 hitUv))
+                {
+                    isHoldingBlanch = true;
+                    holdBlanchUv = hitUv;
+                    holdBlanchSec = 0f;
+                    caseManager.BeginDirectBlanchHold(hitUv);
+                }
+                else
+                {
+                    holdEligible = false;
+                }
+                return;
+            }
+            return;
+        }
+
+        if (!overUi)
+        {
+            Rotate(dragDelta);
+        }
+    }
+
+    void ReleaseBlanchIfNeeded()
+    {
+        if (isHoldingBlanch && caseManager != null)
+        {
+            caseManager.EndDirectBlanchHold(holdBlanchUv, blanchDoneThisHold);
+        }
+        isHoldingBlanch = false;
+        blanchDoneThisHold = false;
+        holdEligible = false;
+        holdStationarySec = 0f;
+        holdBlanchSec = 0f;
     }
 
     public Vector3 GetPivotWorld()

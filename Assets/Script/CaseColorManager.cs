@@ -4,6 +4,7 @@ using TMPro;
 using UnityEngine;
 
 public enum BodyRegion { Kepala, Dada, Perut, Pelvis, Punggung, Tungkai }
+public enum LivorCondition { Memudar, Menetap, UjungTungkai }
 
 [System.Serializable]
 public class WoundSpot
@@ -79,13 +80,65 @@ public class CaseColorManager : MonoBehaviour
 
     int activeCase = -1;
     bool tintApplied;
+    bool suppressRemoteSync;
     HashSet<BodyRegion> revealed = new HashSet<BodyRegion>();
+    HashSet<BodyRegion> physicalScannedRegions = new HashSet<BodyRegion>();
+
+    Color32[] paleSkinPixels;
+    Color32[] preBlanchPixels;
+    bool isDirectBlanchHolding;
+    int directBx, directBy, directBw, directBh;
+    float lastDirectAmount;
+    float lastAppliedDirectAmount;
+    Coroutine refillCoroutine;
 
     public int ActiveCase { get { return activeCase; } }
 
     // Untuk dashboard / script lain
     public event System.Action<int> OnCaseSelected;                          // indeks kasus
     public event System.Action<int, BodyRegion, string, string> OnFinding;   // kasus, bagian, judul, isi
+    public event System.Action<int, BodyRegion> OnRegionInspected;           // kasus, bagian (termasuk re-inspeksi)
+    public event System.Action<int, BodyRegion> OnPhysicalActionCardScanned; // kartu fisik tindakan discan Vuforia
+    public event System.Action<float> OnDirectBlanchProgress;                // 0..1 saat menekan body 3D
+    public event System.Action<LivorCondition, bool> OnDirectBlanchEnded;    // kondisi, selesai 3 detik
+
+    public static BodyRegion NormalizeScanRegion(BodyRegion region)
+    {
+        if (region == BodyRegion.Punggung || region == BodyRegion.Tungkai) return BodyRegion.Dada;
+        return region;
+    }
+
+    public void NotifyPhysicalActionCardScanned(BodyRegion region)
+    {
+        if (activeCase < 0) return;
+        BodyRegion norm = NormalizeScanRegion(region);
+        physicalScannedRegions.Add(norm);
+        if (OnPhysicalActionCardScanned != null) OnPhysicalActionCardScanned(activeCase, norm);
+    }
+
+    public bool IsRegionPhysicallyScanned(BodyRegion region)
+    {
+        return activeCase >= 0 && physicalScannedRegions.Contains(NormalizeScanRegion(region));
+    }
+
+    public LivorCondition GetLivorCondition(int caseIndex)
+    {
+        switch (caseIndex)
+        {
+            case 1: // CS-02 Gudang Pabrik (> 8 jam)
+            case 2: // CS-03 Kebun Terbuka (> 18-24 jam)
+                return LivorCondition.Menetap;
+            case 5: // CS-06 Gantung Diri (ujung tungkai)
+                return LivorCondition.UjungTungkai;
+            default: // CS-01, CS-04, CS-05, CS-07 (< 8 jam)
+                return LivorCondition.Memudar;
+        }
+    }
+
+    public LivorCondition CurrentLivorCondition
+    {
+        get { return activeCase >= 0 ? GetLivorCondition(activeCase) : LivorCondition.Memudar; }
+    }
 
     public string GetCaseName()
     {
@@ -162,8 +215,69 @@ public class CaseColorManager : MonoBehaviour
         texId = mat.HasProperty("_BaseMap")
             ? Shader.PropertyToID("_BaseMap")    // URP
             : Shader.PropertyToID("_MainTex");   // Built-in
+        EnsureBodyCollider();
         ResetSkin();
         if (thermometer) thermometer.SetActive(false);
+    }
+
+    void Start()
+    {
+        var net = WebTelemetryClient.Instance;
+        net.OnRemoteCaseChanged += HandleRemoteCaseChanged;
+        net.EnsurePollingStarted();
+        // Sengaja tidak langsung mengaktifkan kasus saat Start():
+        // Pemain tetap harus scan Kartu Kasus fisik di AR terlebih dahulu.
+    }
+
+    void OnDestroy()
+    {
+        var net = FindAnyObjectByType<WebTelemetryClient>();
+        if (net != null)
+        {
+            net.OnRemoteCaseChanged -= HandleRemoteCaseChanged;
+        }
+    }
+
+    void HandleRemoteCaseChanged(int caseNumOneBased)
+    {
+        // Hanya ikut ganti kasus dari web jika sesi kasus sudah dimulai lewat scan kartu fisik
+        if (activeCase < 0) return;
+        int idx = caseNumOneBased - 1;
+        if (idx >= 0 && idx < forensicCases.Count)
+        {
+            SetActiveCaseFromRemote(idx);
+        }
+    }
+
+    public void SetActiveCaseFromRemote(int index)
+    {
+        suppressRemoteSync = true;
+        try
+        {
+            SetActiveCase(index);
+        }
+        finally
+        {
+            suppressRemoteSync = false;
+        }
+    }
+
+    void EnsureBodyCollider()
+    {
+        if (bodyRenderer == null) return;
+        if (bodyRenderer.GetComponent<Collider>() != null) return;
+
+        var mf = bodyRenderer.GetComponent<MeshFilter>();
+        if (mf != null && mf.sharedMesh != null)
+        {
+            var mc = bodyRenderer.gameObject.AddComponent<MeshCollider>();
+            mc.sharedMesh = mf.sharedMesh;
+            mc.convex = false;
+        }
+        else
+        {
+            bodyRenderer.gameObject.AddComponent<BoxCollider>();
+        }
     }
 
     public void ResetSkin()
@@ -172,6 +286,9 @@ public class CaseColorManager : MonoBehaviour
                                    TextureFormat.RGBA32, false);
         runtimeTex.SetPixels32(baseTexture.GetPixels32());
         runtimeTex.Apply();
+        paleSkinPixels = runtimeTex.GetPixels32();
+        preBlanchPixels = null;
+        isDirectBlanchHolding = false;
         mat.SetTexture(texId, runtimeTex);
     }
 
@@ -195,10 +312,14 @@ public class CaseColorManager : MonoBehaviour
 
         activeCase = index;
         revealed.Clear();
+        physicalScannedRegions.Clear();
         tintApplied = false;
         ResetSkin();
 
         StopAllCoroutines();
+        refillCoroutine = null;
+        preBlanchPixels = null;
+        isDirectBlanchHolding = false;
         if (thermometer) thermometer.SetActive(false);
 
         // Pucat keseluruhan langsung terlihat begitu kasus dipilih
@@ -211,6 +332,10 @@ public class CaseColorManager : MonoBehaviour
         }
 
         if (OnCaseSelected != null) OnCaseSelected(index);
+        if (!suppressRemoteSync)
+        {
+            WebTelemetryClient.Instance.MarkLocalCaseSelected(index + 1, broadcastToWeb: true);
+        }
     }
 
     // Dipanggil saat kartu TINDAKAN discan
@@ -227,6 +352,8 @@ public class CaseColorManager : MonoBehaviour
             StopAllCoroutines();
             StartCoroutine(AnimateTemp(startTemp, c.bodyTemp));
         }
+
+        if (OnRegionInspected != null) OnRegionInspected(activeCase, region);
 
         if (!revealed.Add(region)) return;    // bagian ini sudah dibuka teksturnya
 
@@ -360,6 +487,218 @@ public class CaseColorManager : MonoBehaviour
         for (int i = 0; i < px.Length; i++)
             px[i] = Color.Lerp((Color)px[i], tint, strength);
         runtimeTex.SetPixels32(px);
+        paleSkinPixels = px;
+    }
+
+    // ---------- Simulasi Uji Tekan Lebam (Blanch Test 3D) ----------
+    public void PrepareRegionalBlanch()
+    {
+        if (activeCase < 0 || runtimeTex == null) return;
+        RestorePreBlanchSnapshotIfNeeded();
+        RevealRegion(BodyRegion.Dada);
+        preBlanchPixels = runtimeTex.GetPixels32();
+    }
+
+    public void SetRegionalBlanchAmount(float amount01)
+    {
+        if (activeCase < 0 || runtimeTex == null || preBlanchPixels == null || paleSkinPixels == null) return;
+        if (GetLivorCondition(activeCase) != LivorCondition.Memudar) return;
+
+        var c = forensicCases[activeCase];
+        int w = runtimeTex.width;
+        int h = runtimeTex.height;
+        float amt = Mathf.Clamp01(amount01) * 0.88f;
+
+        foreach (var s in c.spots)
+        {
+            if (s.isVein || s.useCustomColor) continue;
+            if (s.region != BodyRegion.Dada && s.region != BodyRegion.Punggung) continue;
+
+            int cx = Mathf.RoundToInt(s.uv.x * w);
+            int cy = Mathf.RoundToInt(s.uv.y * h);
+            int r = Mathf.Max(8, Mathf.RoundToInt(s.radius * w));
+            ApplyBlanchDisk(cx, cy, r, w, h, amt);
+        }
+        runtimeTex.Apply(false);
+    }
+
+    public void FinishRegionalBlanchAndRefill(float duration = 2.6f)
+    {
+        if (activeCase < 0 || GetLivorCondition(activeCase) != LivorCondition.Memudar)
+        {
+            RestorePreBlanchSnapshotIfNeeded();
+            return;
+        }
+        if (refillCoroutine != null) StopCoroutine(refillCoroutine);
+        refillCoroutine = StartCoroutine(AnimateRegionalRefill(duration));
+    }
+
+    IEnumerator AnimateRegionalRefill(float duration)
+    {
+        if (activeCase < 0 || GetLivorCondition(activeCase) != LivorCondition.Memudar)
+        {
+            preBlanchPixels = null;
+            refillCoroutine = null;
+            yield break;
+        }
+
+        // Tahan kondisi pucat sejenak setelah uji tekan selesai agar terlihat jelas sebelum re-fill
+        yield return new WaitForSeconds(0.9f);
+
+        float el = 0f;
+        float stepWait = 0.06f;
+        while (el < duration && preBlanchPixels != null)
+        {
+            el += stepWait;
+            float remaining = Mathf.Clamp01(1f - (el / duration));
+            SetRegionalBlanchAmount(remaining);
+            yield return new WaitForSeconds(stepWait);
+        }
+        RestorePreBlanchSnapshotIfNeeded();
+    }
+
+    public void BeginDirectBlanchHold(Vector2 uv)
+    {
+        if (activeCase < 0 || runtimeTex == null) return;
+        RestorePreBlanchSnapshotIfNeeded();
+        RevealRegion(BodyRegion.Dada);
+
+        preBlanchPixels = runtimeTex.GetPixels32();
+        isDirectBlanchHolding = true;
+        lastDirectAmount = 0f;
+        lastAppliedDirectAmount = -1f;
+
+        int w = runtimeTex.width;
+        int h = runtimeTex.height;
+        int cx = Mathf.RoundToInt(uv.x * w);
+        int cy = Mathf.RoundToInt(uv.y * h);
+        int r = Mathf.Max(22, Mathf.RoundToInt(0.095f * w));
+
+        directBx = Mathf.Max(0, cx - r);
+        directBy = Mathf.Max(0, cy - r);
+        int maxX = Mathf.Min(w, cx + r);
+        int maxY = Mathf.Min(h, cy + r);
+        directBw = Mathf.Max(0, maxX - directBx);
+        directBh = Mathf.Max(0, maxY - directBy);
+    }
+
+    public void UpdateDirectBlanchHold(Vector2 uv, float progress01)
+    {
+        if (!isDirectBlanchHolding || activeCase < 0 || runtimeTex == null || preBlanchPixels == null || paleSkinPixels == null) return;
+
+        float p = Mathf.Clamp01(progress01);
+        lastDirectAmount = p;
+        if (OnDirectBlanchProgress != null) OnDirectBlanchProgress(p);
+
+        if (GetLivorCondition(activeCase) != LivorCondition.Memudar) return;
+        if (lastAppliedDirectAmount >= 0f && p < 1f && Mathf.Abs(p - lastAppliedDirectAmount) < 0.04f) return;
+        lastAppliedDirectAmount = p;
+
+        int w = runtimeTex.width;
+        int h = runtimeTex.height;
+        int cx = Mathf.RoundToInt(uv.x * w);
+        int cy = Mathf.RoundToInt(uv.y * h);
+        int r = Mathf.Max(22, Mathf.RoundToInt(0.095f * w));
+
+        ApplyBlanchDisk(cx, cy, r, w, h, p * 0.94f);
+        runtimeTex.Apply(false);
+    }
+
+    public void EndDirectBlanchHold(Vector2 uv, bool completedThreeSeconds)
+    {
+        if (!isDirectBlanchHolding) return;
+        isDirectBlanchHolding = false;
+
+        LivorCondition cond = CurrentLivorCondition;
+        if (OnDirectBlanchEnded != null) OnDirectBlanchEnded(cond, completedThreeSeconds);
+
+        if (cond == LivorCondition.Memudar && lastDirectAmount > 0.05f && directBw > 0 && directBh > 0)
+        {
+            if (refillCoroutine != null) StopCoroutine(refillCoroutine);
+            refillCoroutine = StartCoroutine(AnimateDirectRefill(uv, lastDirectAmount, 2.6f));
+        }
+        else
+        {
+            RestorePreBlanchSnapshotIfNeeded();
+        }
+    }
+
+    IEnumerator AnimateDirectRefill(Vector2 uv, float startAmount, float duration)
+    {
+        int w = runtimeTex.width;
+        int h = runtimeTex.height;
+        int cx = Mathf.RoundToInt(uv.x * w);
+        int cy = Mathf.RoundToInt(uv.y * h);
+        int r = Mathf.Max(22, Mathf.RoundToInt(0.095f * w));
+
+        yield return new WaitForSeconds(0.75f);
+
+        float el = 0f;
+        float stepWait = 0.06f;
+        while (el < duration && preBlanchPixels != null)
+        {
+            el += stepWait;
+            float remain = Mathf.Clamp01(1f - (el / duration)) * startAmount;
+            ApplyBlanchDisk(cx, cy, r, w, h, remain * 0.94f);
+            runtimeTex.Apply(false);
+            yield return new WaitForSeconds(stepWait);
+        }
+        RestorePreBlanchSnapshotIfNeeded();
+        refillCoroutine = null;
+    }
+
+    void ApplyBlanchDisk(int cx, int cy, int r, int texW, int texH, float strength)
+    {
+        int x0 = Mathf.Max(0, cx - r);
+        int y0 = Mathf.Max(0, cy - r);
+        int x1 = Mathf.Min(texW, cx + r);
+        int y1 = Mathf.Min(texH, cy + r);
+        int bw = x1 - x0;
+        int bh = y1 - y0;
+        if (bw <= 0 || bh <= 0) return;
+
+        Color32 blanchWhite = new Color32(246, 240, 236, 255);
+        Color32[] block = new Color32[bw * bh];
+        for (int ly = 0; ly < bh; ly++)
+        {
+            int py = y0 + ly;
+            int rowOff = py * texW;
+            int outOff = ly * bw;
+            for (int lx = 0; lx < bw; lx++)
+            {
+                int px = x0 + lx;
+                int srcIdx = rowOff + px;
+                Color32 orig = preBlanchPixels[srcIdx];
+                float dx = px - cx;
+                float dy = py - cy;
+                float d = Mathf.Sqrt(dx * dx + dy * dy);
+                if (d > r)
+                {
+                    block[outOff + lx] = orig;
+                    continue;
+                }
+                float t = 1f - (d / r);
+                float falloff = t * t * (3f - 2f * t); // smoothstep agar pinggir halus
+                Color32 pale = Color32.Lerp(paleSkinPixels[srcIdx], blanchWhite, 0.55f);
+                block[outOff + lx] = Color32.Lerp(orig, pale, strength * falloff);
+            }
+        }
+        runtimeTex.SetPixels32(x0, y0, bw, bh, block);
+    }
+
+    void RestorePreBlanchSnapshotIfNeeded()
+    {
+        if (refillCoroutine != null)
+        {
+            StopCoroutine(refillCoroutine);
+            refillCoroutine = null;
+        }
+        if (preBlanchPixels != null && runtimeTex != null)
+        {
+            runtimeTex.SetPixels32(preBlanchPixels);
+            runtimeTex.Apply(false);
+            preBlanchPixels = null;
+        }
     }
 
     void PaintScattered(WoundSpot s, ForensicCase c)

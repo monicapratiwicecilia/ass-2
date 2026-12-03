@@ -120,6 +120,7 @@ public class CardPopup : MonoBehaviour
             }
             else
             {
+                manager.NotifyPhysicalActionCardScanned(region);
                 manager.RevealRegion(region);
                 manager.TryGetText(region, out title, out body);
             }

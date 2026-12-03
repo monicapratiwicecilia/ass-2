@@ -16,6 +16,7 @@ public static class AndroidBuildSetupHelper
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
         PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel29;
         PlayerSettings.Android.forceInternetPermission = true;
+        PlayerSettings.insecureHttpOption = InsecureHttpOption.AlwaysAllowed;
 
         if (System.IO.File.Exists("Assets/Scenes/MainMenu.unity"))
         {
@@ -35,7 +36,16 @@ public static class AndroidBuildSetupHelper
             "✔ Scripting Backend: IL2CPP\n" +
             "✔ Target Architecture: ARM64\n" +
             "✔ Minimum SDK: API Level 29 (Android 10.0+ untuk Vuforia 11)\n" +
-            "✔ Package Name: com.monica.tubesvol2\n\n" +
+            "✔ Package Name: com.monica.tubesvol2\n" +
+            "✔ Cleartext HTTP (telemetry.php): Always Allowed\n\n" +
             "Silakan buka File > Build Profiles dan klik 'Build'!", "OK");
+    }
+
+    public static void ApplyInsecureHttpOptionBatch()
+    {
+        PlayerSettings.Android.forceInternetPermission = true;
+        PlayerSettings.insecureHttpOption = InsecureHttpOption.AlwaysAllowed;
+        AssetDatabase.SaveAssets();
+        Debug.Log("[AR Build Helper] PlayerSettings.insecureHttpOption = AlwaysAllowed diterapkan.");
     }
 }

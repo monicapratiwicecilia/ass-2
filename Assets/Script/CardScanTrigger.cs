@@ -16,6 +16,10 @@ public class CardScanTrigger : MonoBehaviour
 
     void OnStatus(ObserverBehaviour b, TargetStatus s)
     {
-        if (s.Status == Status.TRACKED) manager.RevealRegion(region);
+        if (s.Status == Status.TRACKED && manager != null && manager.ActiveCase >= 0)
+        {
+            manager.NotifyPhysicalActionCardScanned(region);
+            manager.RevealRegion(region);
+        }
     }
 }
